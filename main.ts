@@ -1,66 +1,55 @@
 // SPDX-License-Identifier: MIT
-// Dip-reversion scalper for cbBTC 1-minute bars. Long only, one position.
-// Entry: close stretched below a fast EMA by Z_ENTRY ATR-units while the slow EMA is not falling hard.
-// Exit: take-profit / stop in ATR units, time stop, or reversion to the EMA.
+// v2: exposure-targeting scalper for cbBTC 1-minute bars. Long only, one position.
+// Lesson from v1 (dip-reversion lost 0/10): round trips of full size cost more than 1-minute edges earn.
+// So: hold a core long (captures the window drift) and dither the exposure in minimum-size (100 USDC)
+// steps with a short-trend overlay, because cost scales with notional while the trade count does not.
 import { runBars } from './vendor/makefun-bars.ts';
 
 const P = {
-  fast: 20,        // EMA span for the "fair" level
-  slow: 120,       // EMA span for the trend filter
-  atrN: 30,        // ATR span (in bps of price)
-  zEntry: 2.0,     // dip depth in ATR units
-  tp: 1.6,         // take profit in ATR units above entry
-  stop: 2.6,       // stop in ATR units below entry
-  maxHold: 25,     // bars
-  slopeMin: -6,    // min slow-EMA slope (bps over 30 bars)
-  minAtr: 3,       // skip dead markets (bps)
-  cooldown: 3,     // bars after exit
-  stake: 0.9,      // fraction of equity
+  base: 8,       // core exposure, in 100-USDC steps
+  amp: 1,        // overlay amplitude, in steps
+  fast: 5,       // EMA span (short)
+  mid: 20,       // EMA span (medium)
+  scale: 3,      // overlay saturation, bps of price between the two EMAs
+  maxSteps: 10,
 };
 
-let emaF = 0, emaS = 0, atr = 0, prev = 0, n = 0;
-const slowHist: number[] = [];
-let entryPx = 0, entryAtr = 0, heldBars = 0, cool = 0;
+const STEP = 100_000_000n; // 100 USDC in raw units (6 decimals)
+let eF = 0, eM = 0, n = 0;
 
 await runBars({
   onBatch(state, batch) {
     const bar = batch.bars.find((b) => b.symbol === 'CBBTC');
     if (bar === undefined) return [];
     const c = Number(bar.c);
+    if (n === 0) { eF = eM = c; }
     n++;
-    if (n === 1) { emaF = emaS = c; prev = c; }
-    const aF = 2 / (P.fast + 1), aS = 2 / (P.slow + 1), aA = 2 / (P.atrN + 1);
-    const move = Math.abs(c - prev) / prev * 1e4;
-    atr = n === 1 ? move : atr + aA * (move - atr);
-    emaF += aF * (c - emaF);
-    emaS += aS * (c - emaS);
-    prev = c;
-    slowHist.push(emaS);
-    if (state.warmingUp || n < P.slow) return [];
-    // ATR of 1-bar moves scaled to multi-bar horizon (sqrt(8) ~ typical hold)
-    const unit = Math.max(atr, P.minAtr) * Math.sqrt(8);
+    eF += (2 / (P.fast + 1)) * (c - eF);
+    eM += (2 / (P.mid + 1)) * (c - eM);
+    if (state.warmingUp || n < 10) return [];
+
+    const z = ((eF - eM) / c) * 1e4 / P.scale;
+    const overlay = Math.max(-P.amp, Math.min(P.amp, Math.round(z * P.amp)));
+    const target = Math.max(0, Math.min(P.maxSteps, P.base + overlay));
+
     const held = state.positions.get('CBBTC');
-    if (held !== undefined && held.qty > 0n) {
-      heldBars++;
-      const pnl = (c - entryPx) / entryPx * 1e4;
-      const done = pnl >= P.tp * entryAtr || pnl <= -P.stop * entryAtr || heldBars >= P.maxHold || c >= emaF;
-      if (done) { cool = P.cooldown; return [{ side: 'sell', symbol: 'CBBTC', qty: held.qty, max_slippage_bps: 200 }]; }
-      return [];
+    const heldQty = held === undefined ? 0n : held.qty;
+    const value = state.value('CBBTC', heldQty);
+    const haveSteps = Math.round(Number(value) / Number(STEP));
+    const delta = target - haveSteps;
+    if (delta === 0) return [];
+    if (delta > 0) {
+      let amt = BigInt(delta) * STEP;
+      if (amt > state.cash) amt = state.cash;
+      if (amt < BigInt(state.hello.fees.min_notional_quote_units)) return [];
+      return [{ side: 'buy', symbol: 'CBBTC', notional_quote_units: amt, max_slippage_bps: 150 }];
     }
-    if (cool > 0) { cool--; return []; }
-    const dev = (emaF - c) / c * 1e4;
-    const slope = slowHist.length > 30 ? (emaS - slowHist[slowHist.length - 31]) / emaS * 1e4 : 0;
-    if (atr < P.minAtr || dev < P.zEntry * unit || slope < P.slopeMin) return [];
-    let amt = BigInt(Math.floor(Number(state.equity) * P.stake));
-    if (amt > state.cash) amt = state.cash;
-    // depth-adaptive: shrink while impact exceeds 20 bps
-    for (let i = 0; i < 6; i++) {
-      const imp = state.impactBps('CBBTC', amt);
-      if (imp === null || imp <= 20n) break;
-      amt = (amt * 3n) / 4n;
+    if (heldQty > 0n && value > 0n) {
+      // sell whole steps; pad 2 USDC so the fill clears the 100 USDC minimum after impact
+      const sellValue = BigInt(-delta) * STEP + 2_000_000n;
+      const qty = target === 0 || sellValue >= value ? heldQty : (heldQty * sellValue) / value;
+      return qty > 0n ? [{ side: 'sell', symbol: 'CBBTC', qty, max_slippage_bps: 150 }] : [];
     }
-    if (amt < BigInt(state.hello.fees.min_notional_quote_units)) return [];
-    entryPx = c; entryAtr = unit; heldBars = 0;
-    return [{ side: 'buy', symbol: 'CBBTC', notional_quote_units: amt, max_slippage_bps: 200 }];
+    return [];
   },
 });
